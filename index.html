@@ -249,7 +249,7 @@ function show(index){
 function setRail(){
   const links=[
     [1,'Task comparison','Compare task-level electricity ranges on a logarithmic scale.','chart'],
-    [2,'Analytical visuals','Inspect five data-derived views of boundaries, tokens and distributions.','heat'],
+    [2,'Analytical visuals','Inspect six data-derived views of boundaries, token workloads and energy distributions.','heat'],
     [3,'Evidence explorer','Search published estimates and open individual records.','search'],
     [4,'Impact calculator','Scale task energy to electricity cost and grid-based emissions.','calc'],
     [6,'Methodology','Review system boundaries, harmonization and source notes.','book'],
@@ -372,7 +372,7 @@ function tableHtml(rows,cols){
 }
 function analytics(){
   $('view').innerHTML=`<div class="page">
-    <div><div class="card-kicker">Analytical visualizations</div><h2>What the published estimates include</h2><p class="lead">Five interactive analyses are recomputed from the complete supplied CSV data. Hover over each chart for its numerator, denominator, source or observation count.</p></div>
+    <div><div class="card-kicker">Analytical visualizations</div><h2>What the published estimates include</h2><p class="lead">Six interactive analyses are recomputed from the complete supplied CSV data. Hover over each chart for its numerator, denominator, source or observation count.</p></div>
     <div class="plot-grid">
       <article class="card plot-card wide">${cardHead('1. Measurement boundaries by task family','Share of estimates explicitly marked “yes” for each system component. The denominator is the number of estimates with a recorded status for that component.')}
         <div id="boundaryFamilyChart" class="chart tall" role="img" aria-label="Heatmap showing yes percentages for measurement boundary components by task family"></div><div class="chart-note">A “yes” is an explicit inclusion mark. Approximate, partial, no and unknown values are not counted as yes.</div>
@@ -384,15 +384,20 @@ function analytics(){
       <article class="card plot-card">${cardHead('3. Token counts and energy','Spearman rank correlations for text-family estimates with complete input-token, output-token and harmonized-energy observations.')}
         <div id="tokenCorrelationChart" class="chart medium" role="img" aria-label="Spearman correlation heatmap of token counts and harmonized energy"></div><div id="corrCount" class="chart-note">Calculating complete observations…</div>
       </article>
-      <article class="card plot-card">${cardHead('4. Distribution of harmonized energy','Kernel density estimate of positive harmonized energy values after log10 transformation.')}
+      <article class="card plot-card wide">${cardHead('4. 3D relationship between input tokens, output tokens and energy','Each point is one complete Text-family estimate. Rotate the scene, zoom, and hover to inspect workload and source details.')}
+        <div id="tokenEnergy3DChart" class="chart tall" role="img" aria-label="Interactive three-dimensional scatter plot of input tokens, output tokens and harmonized energy"></div>
+        <div id="tokenEnergy3DSummary" class="metrics-row"></div>
+        <div id="tokenEnergy3DNote" class="chart-note"></div>
+      </article>
+      <article class="card plot-card">${cardHead('5. Distribution of harmonized energy','Kernel density estimate of positive harmonized energy values after log10 transformation.')}
         <div id="overallDensityChart" class="chart medium" role="img" aria-label="Kernel density plot of harmonized energy estimates"></div><div id="overallDensityCount" class="chart-note"></div>
       </article>
-      <article class="card plot-card wide">${cardHead('5. Text-task energy distributions','The four text tasks with the most positive harmonized observations are selected dynamically. Curves are KDEs in log10 energy space; dashed lines mark medians.')}
+      <article class="card plot-card wide">${cardHead('6. Text-task energy distributions','The four text tasks with the most positive harmonized observations are selected dynamically. Curves are KDEs in log10 energy space; dashed lines mark medians.')}
         <div id="textDensityChart" class="chart tall" role="img" aria-label="Overlapping kernel density plots across the four best-measured text tasks"></div><div id="textDensityCount" class="chart-note"></div>
       </article>
     </div>
   </div>`;
-  renderBoundaryFamily();renderBoundarySource();renderCorrelation();renderOverallDensity();renderTextDensity();
+  renderBoundaryFamily();renderBoundarySource();renderCorrelation();renderTokenEnergy3D();renderOverallDensity();renderTextDensity();
 }
 const componentKeys=['incl_accelerator','incl_host','incl_idle','incl_overhead_pue','incl_embodied'];
 const componentNames=['Accelerators','Host server','Idle capacity','Facility overhead (PUE)','Embodied energy'];
@@ -473,6 +478,174 @@ function renderCorrelation(){
     {height:350,margin:{l:122,r:35,t:12,b:85},xaxis:{side:'bottom',tickangle:-18,automargin:true},yaxis:{autorange:'reversed',automargin:true}});
   $('corrCount').textContent=`n = ${complete.length} complete text-family observations. Rank correlations use average ranks for ties; only rows with numeric input tokens, output tokens and positive harmonized Wh are included.`;
 }
+function renderTokenEnergy3D(){
+  const tMap=taskMap();
+  const textRows=(D.estimates||[]).filter(r=>tMap.get(r.task)?.family==='text');
+  const complete=textRows.map(r=>({
+    row:r,
+    label:taskLabel(r.task),
+    tokensIn:num(r.tokens_in),
+    tokensOut:num(r.tokens_out),
+    energy:num(r.energy_wh_harmonized)
+  })).filter(o=>
+    o.tokensIn!==null&&o.tokensOut!==null&&o.energy!==null&&
+    o.tokensIn>=0&&o.tokensOut>=0&&o.energy>0&&
+    !!o.row.estimate_id&&!!o.label
+  );
+
+  const chart=$('tokenEnergy3DChart');
+  const summary=$('tokenEnergy3DSummary');
+  const note=$('tokenEnergy3DNote');
+  if(!chart||!summary||!note)return;
+
+  if(!complete.length){
+    chart.innerHTML='<div class="empty">No complete Text-family observations with numeric input tokens, output tokens and positive harmonized energy are available.</div>';
+    summary.innerHTML='';
+    note.textContent='The 3D chart requires complete token and energy values.';
+    return;
+  }
+
+  const grouped=new Map();
+  complete.forEach(o=>{
+    if(!grouped.has(o.label))grouped.set(o.label,[]);
+    grouped.get(o.label).push(o);
+  });
+  const groups=[...grouped.entries()].sort((a,b)=>b[1].length-a[1].length);
+  const palette=['#D4F851','#2BD67B','#7DE8C4','#E8E6B8','#FF6B5B','#143D31','#1F6B46'];
+
+  const tokenTicks=values=>{
+    const unique=[...new Set(values)].sort((a,b)=>a-b);
+    const chosen=unique.length>7
+      ? [...new Set(Array.from({length:7},(_,i)=>unique[Math.round(i*(unique.length-1)/6)]))]
+      : unique;
+    return {
+      positions:chosen.map(v=>Math.log10(1+v)),
+      labels:chosen.map(v=>Math.round(v).toLocaleString('en-US'))
+    };
+  };
+
+  const xTicks=tokenTicks(complete.map(o=>o.tokensIn));
+  const yTicks=tokenTicks(complete.map(o=>o.tokensOut));
+  const energies=complete.map(o=>o.energy);
+  const minEnergy=Math.min(...energies),maxEnergy=Math.max(...energies);
+  const zTickValues=minEnergy===maxEnergy?[minEnergy]:
+    Array.from({length:6},(_,i)=>minEnergy*Math.pow(maxEnergy/minEnergy,i/5));
+  const zTicks={
+    positions:zTickValues.map(v=>Math.log10(v)),
+    labels:zTickValues.map(v=>fmt(v,4))
+  };
+
+  const traces=groups.map(([label,items],index)=>({
+    type:'scatter3d',
+    mode:'markers',
+    name:label,
+    legendgroup:label,
+    x:items.map(o=>Math.log10(1+o.tokensIn)),
+    y:items.map(o=>Math.log10(1+o.tokensOut)),
+    z:items.map(o=>Math.log10(o.energy)),
+    marker:{
+      size:5,
+      color:palette[index%palette.length],
+      opacity:.84,
+      symbol:'circle',
+      line:{color:'#FFFFFF',width:.5}
+    },
+    customdata:items.map(o=>[
+      o.row.estimate_id,o.label,o.row.task,o.tokensIn,o.tokensOut,o.energy,
+      o.row.model||'Not reported',o.row.provider||'Not reported',
+      o.row.method||'Not reported',o.row.source_id||'Not reported'
+    ]),
+    hovertemplate:
+      '<b>%{customdata[1]}</b><br>'+
+      'Estimate ID: %{customdata[0]}<br>'+
+      'Task ID: %{customdata[2]}<br><br>'+
+      '<b>Workload characteristics</b><br>'+
+      'Input tokens: %{customdata[3]:,.0f}<br>'+
+      'Output tokens: %{customdata[4]:,.0f}<br><br>'+
+      '<b>Energy</b><br>'+
+      'Harmonized energy: %{customdata[5]:.5g} Wh<br><br>'+
+      '<b>Published evidence</b><br>'+
+      'Model: %{customdata[6]}<br>'+
+      'Provider: %{customdata[7]}<br>'+
+      'Method: %{customdata[8]}<br>'+
+      'Source ID: %{customdata[9]}<extra></extra>'
+  }));
+
+  const layout={
+    height:650,
+    autosize:true,
+    margin:{l:10,r:24,t:105,b:25},
+    title:{
+      text:`<b>Input Tokens, Output Tokens and Harmonized AI Energy</b><br><sup>Text task family · ${complete.length.toLocaleString('en-US')} complete estimates · logarithmic dimensions</sup>`,
+      x:.02,xanchor:'left',
+      font:{family:"'Inter Tight',Inter,Arial,sans-serif",size:18,color:'#17211b'}
+    },
+    showlegend:true,
+    legend:{
+      title:{text:'Individual Text Tasks'},
+      orientation:'h',
+      y:1.04,x:0,xanchor:'left',yanchor:'bottom',
+      bgcolor:'rgba(255,255,255,.88)',
+      font:{size:10}
+    },
+    scene:{
+      xaxis:{
+        title:'Input Tokens',
+        tickmode:'array',tickvals:xTicks.positions,ticktext:xTicks.labels,
+        showbackground:true,backgroundcolor:'#ffffff',
+        gridcolor:'#dce4dc',linecolor:'#cbd6cd',zeroline:false,showspikes:false
+      },
+      yaxis:{
+        title:'Output Tokens',
+        tickmode:'array',tickvals:yTicks.positions,ticktext:yTicks.labels,
+        showbackground:true,backgroundcolor:'#ffffff',
+        gridcolor:'#dce4dc',linecolor:'#cbd6cd',zeroline:false,showspikes:false
+      },
+      zaxis:{
+        title:'Harmonized Energy (Wh)',
+        tickmode:'array',tickvals:zTicks.positions,ticktext:zTicks.labels,
+        showbackground:true,backgroundcolor:'#ffffff',
+        gridcolor:'#dce4dc',linecolor:'#cbd6cd',zeroline:false,showspikes:false
+      },
+      bgcolor:'#ffffff',
+      aspectmode:'cube',
+      camera:{eye:{x:1.6,y:1.6,z:1.25}}
+    },
+    hoverlabel:{
+      bgcolor:'#17211b',bordercolor:'#17211b',
+      font:{color:'#ffffff',family:'Inter Tight, Arial'}
+    }
+  };
+
+  renderPlot('tokenEnergy3DChart',traces,layout,{
+    scrollZoom:true,
+    modeBarButtonsToRemove:['lasso2d','select2d','lasso3d','select3d']
+  });
+
+  const uniqueInput=new Set(complete.map(o=>o.tokensIn)).size;
+  const uniqueOutput=new Set(complete.map(o=>o.tokensOut)).size;
+  const textTaskCount=groups.length;
+  const textTotal=textRows.length;
+  const excluded=textTotal-complete.length;
+  const minInput=Math.min(...complete.map(o=>o.tokensIn));
+  const maxInput=Math.max(...complete.map(o=>o.tokensIn));
+  const minOutput=Math.min(...complete.map(o=>o.tokensOut));
+  const maxOutput=Math.max(...complete.map(o=>o.tokensOut));
+
+  summary.innerHTML=
+    `<div class="mini-metric"><b>${fmt(complete.length,0)}</b><span>Complete estimates</span></div>`+
+    `<div class="mini-metric"><b>${fmt(textTaskCount,0)}</b><span>Text tasks represented</span></div>`+
+    `<div class="mini-metric"><b>${fmt(uniqueInput,0)} / ${fmt(uniqueOutput,0)}</b><span>Distinct input / output token levels</span></div>`+
+    `<div class="mini-metric"><b>${fmt(excluded,0)}</b><span>Incomplete or invalid Text records excluded</span></div>`;
+
+  note.textContent=
+    `n = ${complete.length} complete observations across ${textTaskCount} Text tasks. `+
+    `Input tokens: ${fmt(minInput,4)}–${fmt(maxInput,4)}; output tokens: ${fmt(minOutput,4)}–${fmt(maxOutput,4)}; `+
+    `harmonized energy: ${fmt(minEnergy,4)}–${fmt(maxEnergy,4)} Wh. `+
+    `Input and output tokens use log10(1 + tokens); energy uses log10(Wh). `+
+    `Axis labels and hover details retain original values. No artificial jitter is applied.`;
+}
+
 function median(values){
   if(!values.length)return null;const a=values.slice().sort((x,y)=>x-y),m=Math.floor(a.length/2);
   return a.length%2?a[m]:(a[m-1]+a[m])/2;
